@@ -18,7 +18,22 @@
  *  enough that a dropped connection costs little to redo. */
 export const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 
-const MAX_CHUNK_ATTEMPTS = 4;
+const MAX_CHUNK_ATTEMPTS = 5;
+
+/** Statuses worth another go: the server is shedding load, not refusing the
+ *  request. 429 is the one to expect, because splitting a transfer into chunks
+ *  multiplies how many requests it costs against a per-second limit. */
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+
+/** `Retry-After` in seconds or as an HTTP date, in ms. Undefined if absent or
+ *  unparseable, in which case the caller falls back to its own backoff. */
+function retryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const secs = Number(header);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+  const at = Date.parse(header);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
+}
 
 /** Pull exactly `n` bytes off the front of a queue of buffers. */
 function takeBytes(queue: Uint8Array[], n: number): Uint8Array {
@@ -72,8 +87,10 @@ export async function putBlobChunked(
 
   const sendChunk = async (offset: number, body: Uint8Array, isFinal: boolean): Promise<void> => {
     let lastError: unknown;
+    let waitMs = 0;
     for (let attempt = 0; attempt < MAX_CHUNK_ATTEMPTS; attempt++) {
-      if (attempt > 0) await delay(500 * 2 ** (attempt - 1), signal);
+      if (waitMs > 0) await delay(waitMs, signal);
+      waitMs = 500 * 2 ** attempt; // backoff for the next round, unless overridden
       try {
         const res = await fetch(url, {
           method: 'PATCH',
@@ -96,11 +113,17 @@ export async function putBlobChunked(
           if (at === offset + body.length) return;
           throw new Error(`upload out of sync: server holds ${at} bytes, expected ${offset}`);
         }
+        if (RETRYABLE_STATUS.has(res.status)) {
+          const after = retryAfterMs(res.headers.get('Retry-After'));
+          if (after !== undefined) waitMs = after;
+          lastError = new Error(`upload failed: HTTP ${res.status}`);
+          continue;
+        }
         throw new Error(`upload failed: HTTP ${res.status}`);
       } catch (e) {
         if (signal?.aborted) throw e;
         // fetch rejects with TypeError on network faults, the only class of
-        // failure a retry can fix. An HTTP status will not change.
+        // failure a retry can fix. Any other HTTP status will not change.
         if (!(e instanceof TypeError)) throw e;
         lastError = e;
       }

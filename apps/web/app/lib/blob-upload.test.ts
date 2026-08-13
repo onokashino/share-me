@@ -113,6 +113,42 @@ describe('putBlobChunked', () => {
     expect(sent[1].offset).toBe(0);
   });
 
+  it('retries a rate-limited chunk instead of failing the upload', async () => {
+    // Chunking multiplies the request count, so a per-second limit is easy to
+    // trip. A 429 must not cost the whole transfer.
+    const payload = new Uint8Array(CHUNK - 4);
+    const { sent } = fakeServer((call) =>
+      call === 0 ? new Response(null, { status: 429, headers: { 'Retry-After': '0' } }) : undefined,
+    );
+
+    await putBlobChunked('id', 'tok', streamOf(payload), payload.length, () => {}, undefined, CHUNK);
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({ offset: 0, final: true });
+  });
+
+  it('retries a 503 from a server shedding load', async () => {
+    const payload = new Uint8Array(CHUNK - 4);
+    const { sent } = fakeServer((call) =>
+      call === 0 ? new Response(null, { status: 503, headers: { 'Retry-After': '0' } }) : undefined,
+    );
+
+    await putBlobChunked('id', 'tok', streamOf(payload), payload.length, () => {}, undefined, CHUNK);
+
+    expect(sent).toHaveLength(2);
+  });
+
+  it('gives up after a bounded number of rate-limited attempts', async () => {
+    const { sent } = fakeServer(() => new Response(null, { status: 429, headers: { 'Retry-After': '0' } }));
+
+    await expect(
+      putBlobChunked('id', 'tok', streamOf(new Uint8Array(CHUNK - 4)), CHUNK, () => {}, undefined, CHUNK),
+    ).rejects.toThrow(/HTTP 429/);
+    // Bounded: a permanently rate-limited server must not loop forever.
+    expect(sent.length).toBeGreaterThan(1);
+    expect(sent.length).toBeLessThanOrEqual(8);
+  });
+
   it('treats a 409 that already accounts for the chunk as delivered', async () => {
     // Not a chunk multiple, so the last request carries real bytes.
     const payload = new Uint8Array(CHUNK * 2 - 4);
