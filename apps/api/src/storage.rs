@@ -39,10 +39,17 @@ impl BlobStore {
         Ok(Self { inner })
     }
 
+    /// Open a multipart writer that a caller can append to across several
+    /// requests (see `upload_session`). `put_stream` is the one-shot case of the
+    /// same thing.
+    pub async fn begin_multipart(&self, key: &str) -> anyhow::Result<WriteMultipart> {
+        let upload = self.inner.put_multipart(&ObjPath::from(key)).await?;
+        Ok(WriteMultipart::new(upload))
+    }
+
     /// Streaming upload; never buffers the whole blob. Returns bytes written.
     pub async fn put_stream(&self, key: &str, body: Body) -> anyhow::Result<u64> {
-        let upload = self.inner.put_multipart(&ObjPath::from(key)).await?;
-        let mut w = WriteMultipart::new(upload);
+        let mut w = self.begin_multipart(key).await?;
         let mut total: u64 = 0;
         let mut s = body.into_data_stream();
         // Stream chunks into WriteMultipart.  We must avoid consuming `w` inside an inner async

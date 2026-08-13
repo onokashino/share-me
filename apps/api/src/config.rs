@@ -105,4 +105,13 @@ impl Config {
     pub fn is_sqlite(&self) -> bool {
         self.database_url.starts_with("sqlite:")
     }
+
+    /// Gap between replenishing one request slot, which is what
+    /// tower_governor's `period` wants. It is the reciprocal of the documented
+    /// requests-per-second setting - passing the rate straight to
+    /// `GovernorConfigBuilder::per_second` would read RATE_LIMIT_PER_SEC=50 as
+    /// one request every 50 seconds.
+    pub fn rate_limit_period(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(1) / self.rate_limit_per_sec.max(1)
+    }
 }

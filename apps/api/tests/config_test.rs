@@ -50,3 +50,30 @@ fn max_expiry_must_be_ge_default_expiry() {
         Ok(())
     });
 }
+
+/// RATE_LIMIT_PER_SEC is documented as requests per second, so the replenish
+/// period handed to the limiter must be its reciprocal. Feeding the rate
+/// straight to `per_second()` inverts it: 50 becomes one request every 50 s.
+#[test]
+fn rate_limit_period_is_the_reciprocal_of_the_rate() {
+    Jail::expect_with(|jail| {
+        jail.clear_env();
+        jail.set_env("PUBLIC_BASE_URL", "https://share.example");
+        jail.set_env("RATE_LIMIT_PER_SEC", "50");
+        let cfg = Config::load().expect("should load");
+        assert_eq!(cfg.rate_limit_period(), std::time::Duration::from_millis(20));
+        Ok(())
+    });
+}
+
+#[test]
+fn rate_limit_period_handles_one_per_second() {
+    Jail::expect_with(|jail| {
+        jail.clear_env();
+        jail.set_env("PUBLIC_BASE_URL", "https://share.example");
+        jail.set_env("RATE_LIMIT_PER_SEC", "1");
+        let cfg = Config::load().expect("should load");
+        assert_eq!(cfg.rate_limit_period(), std::time::Duration::from_secs(1));
+        Ok(())
+    });
+}

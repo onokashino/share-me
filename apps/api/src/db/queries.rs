@@ -136,6 +136,22 @@ impl Db {
         Ok(row.map(|(k,)| k))
     }
 
+    /// storage_key of an upload whose blob has not been committed yet (the
+    /// single-use token is still live). Unlike `consume_upload_token` this does
+    /// not burn the token: a chunked upload needs the key on every chunk and
+    /// only commits once, on the final one.
+    pub async fn storage_key_pending(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let row: Option<(String,)> = match self {
+            Db::Sqlite(p) => sqlx::query_as(
+                "SELECT storage_key FROM uploads WHERE id = ?1 AND upload_token_hash IS NOT NULL")
+                .bind(id).fetch_optional(p).await?,
+            Db::Postgres(p) => sqlx::query_as(
+                "SELECT storage_key FROM uploads WHERE id = $1 AND upload_token_hash IS NOT NULL")
+                .bind(id).fetch_optional(p).await?,
+        };
+        Ok(row.map(|(k,)| k))
+    }
+
     /// Atomic claim-or-resume. Returns the storage info to stream, or Gone.
     pub async fn claim_or_resume(
         &self,

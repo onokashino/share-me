@@ -1,8 +1,15 @@
-use crate::{db::models::NewUpload, error::*, routes::AppState, tokens};
+use crate::{
+    db::models::NewUpload,
+    error::*,
+    routes::AppState,
+    tokens,
+    upload_session::{Registered, Session},
+};
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use axum_extra::{
@@ -114,14 +121,10 @@ pub async fn create(
 
 // ── PUT /api/v1/uploads/{id}/blob ────────────────────────────────────────────
 
-pub async fn put_blob(
-    Path(id): Path<String>,
-    State(st): State<AppState>,
-    // TypedHeader must come before body (body extractor must be last)
-    TypedHeader(auth): TypedHeader<Authorization<Bearer>>,
-    body: Body,
-) -> AppResult<StatusCode> {
-    let row = st.db.auth_row(&id).await?.ok_or(AppError::NotFound)?;
+/// Verify the bearer against the upload token without burning it. Chunked
+/// uploads re-authenticate on every chunk and only commit on the last one.
+async fn auth_upload(st: &AppState, id: &str, bearer: &str) -> AppResult<()> {
+    let row = st.db.auth_row(id).await?.ok_or(AppError::NotFound)?;
     let (_owner, _dl, upload_hash, upload_exp) = row;
 
     // upload_token_hash being NULL means the blob was already uploaded (single-use cleared)
@@ -135,9 +138,20 @@ pub async fn put_blob(
     }
 
     // Constant-time compare
-    if !tokens::hash_eq(&upload_hash, &tokens::sha256_hex(auth.token())) {
+    if !tokens::hash_eq(&upload_hash, &tokens::sha256_hex(bearer)) {
         return Err(AppError::Unauthorized);
     }
+    Ok(())
+}
+
+pub async fn put_blob(
+    Path(id): Path<String>,
+    State(st): State<AppState>,
+    // TypedHeader must come before body (body extractor must be last)
+    TypedHeader(auth): TypedHeader<Authorization<Bearer>>,
+    body: Body,
+) -> AppResult<StatusCode> {
+    auth_upload(&st, &id, auth.token()).await?;
 
     // Atomically consume the single-use upload token BEFORE streaming so two
     // concurrent PUTs cannot both pass the check and both write the same key.
@@ -150,6 +164,138 @@ pub async fn put_blob(
     st.db.mark_blob_written(&id, written as i64).await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Resumable chunked upload ─────────────────────────────────────────────────
+//
+// PATCH /api/v1/uploads/{id}/blob  - append one chunk at `Upload-Offset`;
+//   `Upload-Complete: ?1` on the last one commits the blob.
+// HEAD  /api/v1/uploads/{id}/blob  - how many bytes the server already holds,
+//   so an interrupted client knows where to resume.
+//
+// Header names follow the IETF resumable-uploads draft. A single PUT of the
+// whole body (above) still works and stays the fast path for small drops; the
+// chunked route exists because intermediaries cap request bodies - Cloudflare
+// rejects anything over 100 MB, nginx over 1 MB by default.
+
+pub const UPLOAD_OFFSET: &str = "upload-offset";
+pub const UPLOAD_COMPLETE: &str = "upload-complete";
+
+fn offset_response(status: StatusCode, offset: u64) -> Response {
+    let mut res = status.into_response();
+    res.headers_mut().insert(UPLOAD_OFFSET, HeaderValue::from(offset));
+    res
+}
+
+fn parse_offset(headers: &HeaderMap) -> AppResult<u64> {
+    headers
+        .get(UPLOAD_OFFSET)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| AppError::BadRequest("Upload-Offset must be a non-negative integer".into()))
+}
+
+fn parse_complete(headers: &HeaderMap) -> bool {
+    headers
+        .get(UPLOAD_COMPLETE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| matches!(v.trim(), "?1" | "1" | "true"))
+}
+
+pub async fn patch_blob(
+    Path(id): Path<String>,
+    State(st): State<AppState>,
+    TypedHeader(auth): TypedHeader<Authorization<Bearer>>,
+    headers: HeaderMap,
+    // Body last. Buffered on purpose: a chunk is bounded by the route's body
+    // limit, and writing it as a unit is what makes `offset` exact - a chunk is
+    // either fully appended and counted, or not appended at all.
+    chunk: Bytes,
+) -> AppResult<Response> {
+    let claimed_offset = parse_offset(&headers)?;
+    let is_final = parse_complete(&headers);
+    auth_upload(&st, &id, auth.token()).await?;
+
+    let sess = match st.sessions.get(&id) {
+        Some(s) => s,
+        None => {
+            // Nothing open for this id: only a chunk starting at zero can begin
+            // one. Anything else is a client resuming onto a session we lost
+            // (restart, idle sweep) - tell it to start over from 0.
+            if claimed_offset != 0 {
+                return Ok(offset_response(StatusCode::CONFLICT, 0));
+            }
+            let key = st.db.storage_key_pending(&id).await?.ok_or(AppError::Gone)?;
+            let writer = st.blob.begin_multipart(&key).await.map_err(AppError::Other)?;
+            match st.sessions.register(&id, Session::new(key, writer)) {
+                Registered::Fresh(s) => s,
+                Registered::Raced { winner, mut loser } => {
+                    loser.abort().await;
+                    winner
+                }
+                Registered::AtCapacity(mut s) => {
+                    s.abort().await;
+                    return Err(AppError::Busy);
+                }
+            }
+        }
+    };
+
+    let mut g = sess.lock().await;
+
+    // Out of sync - most often a retry of a chunk whose 204 never reached the
+    // client. Report the true offset so it re-slices instead of restarting.
+    if claimed_offset != g.offset {
+        return Ok(offset_response(StatusCode::CONFLICT, g.offset));
+    }
+
+    if st.cfg.max_file_size > 0 && g.offset + chunk.len() as u64 > st.cfg.max_file_size {
+        g.abort().await;
+        drop(g);
+        st.sessions.remove(&id);
+        return Err(AppError::TooLarge);
+    }
+
+    if let Err(e) = g.write_chunk(&chunk).await {
+        g.abort().await;
+        drop(g);
+        st.sessions.remove(&id);
+        return Err(AppError::Other(e));
+    }
+
+    if !is_final {
+        return Ok(offset_response(StatusCode::NO_CONTENT, g.offset));
+    }
+
+    // Commit. Burn the single-use token first: if a concurrent whole-file PUT
+    // already claimed this id, we must not also write the object.
+    if st.db.consume_upload_token(&id).await?.is_none() {
+        g.abort().await;
+        drop(g);
+        st.sessions.remove(&id);
+        return Err(AppError::Gone);
+    }
+
+    let finished = g.finish().await;
+    drop(g);
+    st.sessions.remove(&id);
+    let total = finished.map_err(AppError::Other)?;
+    st.db.mark_blob_written(&id, total as i64).await?;
+
+    Ok(offset_response(StatusCode::NO_CONTENT, total))
+}
+
+pub async fn head_blob(
+    Path(id): Path<String>,
+    State(st): State<AppState>,
+    TypedHeader(auth): TypedHeader<Authorization<Bearer>>,
+) -> AppResult<Response> {
+    auth_upload(&st, &id, auth.token()).await?;
+    let offset = match st.sessions.get(&id) {
+        Some(s) => s.lock().await.offset,
+        None => 0,
+    };
+    Ok(offset_response(StatusCode::NO_CONTENT, offset))
 }
 
 // ── GET /api/v1/uploads/{id}/status ─────────────────────────────────────────

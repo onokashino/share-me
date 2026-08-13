@@ -2,14 +2,15 @@ pub mod download;
 pub mod health;
 pub mod uploads;
 
-use crate::{config::Config, db::Db, storage::BlobStore};
+use crate::{config::Config, db::Db, storage::BlobStore, upload_session::SessionStore};
 use axum::{
     extract::DefaultBodyLimit,
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put, MethodRouter},
     Router,
 };
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::StatusCode;
+use std::convert::Infallible;
 use std::time::Duration;
 use tower::ServiceBuilder;
 use tower_http::{
@@ -26,11 +27,19 @@ use tower_http::{
 /// read/write/idle timeouts (and a standalone deployment should set them too).
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 
+/// Ceiling on a single resumable chunk. The chunk is buffered in memory to make
+/// the append atomic, so this bounds per-request allocation. It also has to stay
+/// under what intermediaries accept: Cloudflare rejects request bodies over
+/// 100 MB. Clients pick their own chunk size well below this (the web app uses
+/// 8 MiB); this is only the ceiling.
+pub const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
     pub blob: BlobStore,
     pub cfg: Config,
+    pub sessions: SessionStore,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -43,23 +52,31 @@ pub fn build_router(state: AppState) -> Router {
     // additional cap.  Both paths stay streaming — no whole-body buffering.
     // Blob PUT in its own sub-Router: disable axum's 2 MB default body limit and
     // optionally apply the operator cap. Stays streaming — no whole-body buffer.
-    let blob_put: Router<AppState> = if max > 0 {
-        Router::new()
-            .route("/api/v1/uploads/{id}/blob", put(uploads::put_blob))
-            .layer(tower_http::limit::RequestBodyLimitLayer::new(max as usize))
+    // The explicit MethodRouter type pins `layer`'s NewError generic to
+    // Infallible; without it inference has several candidates and fails.
+    let put_whole: MethodRouter<AppState> = if max > 0 {
+        put(uploads::put_blob)
+            .layer::<_, Infallible>(tower_http::limit::RequestBodyLimitLayer::new(max as usize))
             .layer(DefaultBodyLimit::disable())
     } else {
-        Router::new()
-            .route("/api/v1/uploads/{id}/blob", put(uploads::put_blob))
-            .layer(DefaultBodyLimit::disable())
+        put(uploads::put_blob).layer(DefaultBodyLimit::disable())
     };
+
+    // Resumable chunked upload shares the path but needs its own, much smaller
+    // body limit: each chunk is buffered whole. Layering the two method routers
+    // separately and merging them keeps one limit per method.
+    let chunked: MethodRouter<AppState> = patch(uploads::patch_blob)
+        .head(uploads::head_blob)
+        .layer::<_, Infallible>(tower_http::limit::RequestBodyLimitLayer::new(MAX_CHUNK_BYTES))
+        .layer(DefaultBodyLimit::disable());
 
     // Streaming routes: blob upload + download. These must NOT get a total-request
     // TimeoutLayer (a large transfer can take a long time legitimately); the GET
     // blob route is added here, after the PUT's body-limit layer, so the limit
     // does not apply to it.
-    let stream_router: Router<AppState> =
-        blob_put.route("/api/v1/dl/{id}/blob", get(download::blob));
+    let stream_router: Router<AppState> = Router::new()
+        .route("/api/v1/uploads/{id}/blob", put_whole.merge(chunked))
+        .route("/api/v1/dl/{id}/blob", get(download::blob));
 
     // Small JSON / metadata routes get a tight total-request timeout so a slow
     // client cannot pin a connection on them (slowloris / slow-read).

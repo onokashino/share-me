@@ -1,95 +1,149 @@
 /**
  * blob-upload.ts — Client-only; direct browser→Rust blob upload.
  *
- * Two paths:
- *  • putBlob       — XMLHttpRequest, gives real upload progress events. Buffered
- *                    body (a Blob). Used when request streaming is unavailable.
- *  • putBlobStream — fetch with a ReadableStream body (`duplex: 'half'`), so the
- *                    ciphertext is sent as it is produced, never fully buffered.
- *                    Needs Chromium + HTTP/2; gated by supportsRequestStreams().
+ * The ciphertext goes up as a series of bounded PATCHes (the resumable protocol
+ * lives in apps/api/src/routes/uploads.rs). Each request carries a plain byte
+ * body, so this needs nothing beyond ordinary fetch (no request streaming, no
+ * browser gate) and only one chunk is ever resident.
  *
- * The upload token is single-use; the 204 response means the server atomically
- * cleared it.
+ * Why not one PUT: a single request body is bounded by whatever sits in front of
+ * the API. Cloudflare rejects bodies over 100 MB, nginx over 1 MB by default,
+ * and a drop at any point costs the whole transfer.
+ *
+ * The upload token is single-use, but the server only burns it when the final
+ * chunk commits, so an interrupted transfer can still be resumed.
  */
 
-export function putBlob(
-  id: string,
-  uploadToken: string,
-  ciphertext: Uint8Array | Blob,
-  onProgress: (p: number) => void,
-  signal?: AbortSignal,
-): Promise<void> {
+/** Bytes per PATCH. Comfortably under every proxy cap we know of, and small
+ *  enough that a dropped connection costs little to redo. */
+export const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+const MAX_CHUNK_ATTEMPTS = 4;
+
+/** Pull exactly `n` bytes off the front of a queue of buffers. */
+function takeBytes(queue: Uint8Array[], n: number): Uint8Array {
+  const out = new Uint8Array(n);
+  let filled = 0;
+  while (filled < n) {
+    const head = queue[0];
+    const need = n - filled;
+    if (head.length <= need) {
+      out.set(head, filled);
+      filled += head.length;
+      queue.shift();
+    } else {
+      out.set(head.subarray(0, need), filled);
+      queue[0] = head.subarray(need);
+      filled = n;
+    }
+  }
+  return out;
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', `/api/v1/uploads/${id}/blob`);
-    xhr.setRequestHeader('Authorization', `Bearer ${uploadToken}`);
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) onProgress(e.loaded / e.total);
-    };
-
-    xhr.onload = () => {
-      if (xhr.status === 204) {
-        resolve();
-      } else {
-        reject(new Error(`upload failed: HTTP ${xhr.status}`));
-      }
-    };
-
-    xhr.onerror = () => reject(new Error('network error during upload'));
-    xhr.onabort = () => reject(new DOMException('Upload aborted', 'AbortError'));
-
-    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
-
-    // Wrap in Blob so the body length is always correct regardless of buffer type
-    const body = ciphertext instanceof Blob ? ciphertext : new Blob([ciphertext.buffer as ArrayBuffer]);
-    xhr.send(body);
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(t);
+        reject(new DOMException('Upload aborted', 'AbortError'));
+      },
+      { once: true },
+    );
   });
 }
 
-let _supportsRequestStreams: boolean | undefined;
-
 /**
- * Whether this browser can send a ReadableStream as a fetch request body.
- * True on Chromium (and only actually works over HTTP/2). False on Firefox /
- * Safari, where we fall back to the buffered XHR path. The standard feature
- * detection: a streaming body would drop the Content-Type, and `duplex` is read
- * during Request construction.
+ * Upload `source` as a series of bounded PATCHes. `totalLength` is only used to
+ * report progress; the server, not the client, is authoritative about how many
+ * bytes have landed.
  */
-export function supportsRequestStreams(): boolean {
-  if (_supportsRequestStreams !== undefined) return _supportsRequestStreams;
-  try {
-    let duplexAccessed = false;
-    const hasContentType = new Request('https://share-me.invalid/', {
-      method: 'POST',
-      body: new ReadableStream(),
-      // @ts-expect-error `duplex` is not yet in the DOM RequestInit type
-      get duplex() {
-        duplexAccessed = true;
-        return 'half';
-      },
-    }).headers.has('Content-Type');
-    _supportsRequestStreams = duplexAccessed && !hasContentType;
-  } catch {
-    _supportsRequestStreams = false;
-  }
-  return _supportsRequestStreams;
-}
-
-export async function putBlobStream(
+export async function putBlobChunked(
   id: string,
   uploadToken: string,
-  body: ReadableStream<Uint8Array>,
+  source: ReadableStream<Uint8Array>,
+  totalLength: number,
+  onProgress: (p: number) => void,
   signal?: AbortSignal,
+  chunkBytes: number = UPLOAD_CHUNK_BYTES,
 ): Promise<void> {
-  const init = {
-    method: 'PUT',
-    headers: { Authorization: `Bearer ${uploadToken}`, 'Content-Type': 'application/octet-stream' },
-    body,
-    duplex: 'half',
-    signal,
-  } as RequestInit & { duplex: 'half' };
-  const res = await fetch(`/api/v1/uploads/${id}/blob`, init);
-  if (res.status !== 204) throw new Error(`upload failed: HTTP ${res.status}`);
+  const url = `/api/v1/uploads/${id}/blob`;
+
+  const sendChunk = async (offset: number, body: Uint8Array, isFinal: boolean): Promise<void> => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_CHUNK_ATTEMPTS; attempt++) {
+      if (attempt > 0) await delay(500 * 2 ** (attempt - 1), signal);
+      try {
+        const res = await fetch(url, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${uploadToken}`,
+            'Content-Type': 'application/octet-stream',
+            'Upload-Offset': String(offset),
+            'Upload-Complete': isFinal ? '?1' : '?0',
+          },
+          body: body as unknown as BodyInit,
+          signal,
+        });
+        if (res.status === 204) return;
+        if (res.status === 409) {
+          // The server disagrees about where we are. The benign cause is a
+          // retry of a chunk whose 204 was lost in transit: it already holds
+          // these bytes, so treat that as done. Anything else means the stream
+          // and the server have diverged, and we cannot rewind a stream.
+          const at = Number(res.headers.get('Upload-Offset'));
+          if (at === offset + body.length) return;
+          throw new Error(`upload out of sync: server holds ${at} bytes, expected ${offset}`);
+        }
+        throw new Error(`upload failed: HTTP ${res.status}`);
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        // fetch rejects with TypeError on network faults, the only class of
+        // failure a retry can fix. An HTTP status will not change.
+        if (!(e instanceof TypeError)) throw e;
+        lastError = e;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('network error during upload');
+  };
+
+  const reader = source.getReader();
+  const pending: Uint8Array[] = [];
+  let pendingLen = 0;
+  let offset = 0;
+  let drained = false;
+  let sentFinal = false;
+
+  try {
+    while (!drained) {
+      const r = await reader.read();
+      if (r.done) {
+        drained = true;
+      } else {
+        pending.push(r.value);
+        pendingLen += r.value.length;
+      }
+
+      while (pendingLen >= chunkBytes || (drained && pendingLen > 0)) {
+        const take = Math.min(chunkBytes, pendingLen);
+        const body = takeBytes(pending, take);
+        pendingLen -= take;
+        const isFinal = drained && pendingLen === 0;
+        await sendChunk(offset, body, isFinal);
+        offset += take;
+        sentFinal ||= isFinal;
+        if (totalLength > 0) onProgress(Math.min(1, offset / totalLength));
+      }
+    }
+
+    // An empty payload, or one that ended exactly on a chunk boundary, still
+    // needs a request carrying the completion flag.
+    if (!sentFinal) {
+      await sendChunk(offset, new Uint8Array(0), true);
+    }
+    onProgress(1);
+  } finally {
+    reader.releaseLock();
+  }
 }

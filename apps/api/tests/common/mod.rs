@@ -7,6 +7,7 @@ use share_me_api::{
     routes::{build_router, AppState},
     storage::BlobStore,
     tokens,
+    upload_session::SessionStore,
 };
 
 // ── DB helpers (used by db/slot/resume tests) ────────────────────────────────
@@ -71,7 +72,15 @@ pub async fn build_state() -> (AppState, tempfile::TempDir) {
     // blob_dir is returned so callers can keep it alive.
     Box::leak(Box::new(db_dir));
 
-    (AppState { db, blob, cfg }, blob_dir)
+    (
+        AppState {
+            db,
+            blob,
+            cfg,
+            sessions: SessionStore::new(),
+        },
+        blob_dir,
+    )
 }
 
 /// Returns a ready-to-use Router (tower::Service) for oneshot testing.
@@ -100,6 +109,7 @@ pub async fn build_state_with_handles(
         db: db.clone(),
         blob: blob.clone(),
         cfg,
+        sessions: SessionStore::new(),
     };
     let router = build_router(state);
     (router, db, blob, db_dir, blob_dir)

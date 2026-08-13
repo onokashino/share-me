@@ -9,7 +9,7 @@ import { loadConfig } from '../config';
 import { resolveServer, orCancel } from '../ui';
 import { resolveSettings, type UpSettingFlags } from '../settings';
 import { DEFAULT_ARGON_PARAMS, deriveArgon2, computeDlAuthHashHex, base64Std } from '../crypto-node';
-import { createUpload, putBlobStream } from '../api';
+import { createUpload, putBlobChunked } from '../api';
 import { buildLink } from '../link';
 import { zipDir } from '../archive';
 import { mimeFromName, humanSecs, humanSize } from '../util';
@@ -131,8 +131,20 @@ export async function runUp(file: string | undefined, opts: UpOpts): Promise<voi
       unlock_in_secs: settings.unlockInSecs,
     });
 
-    s.message(L.upUploading(humanSize(totalLength)));
-    await putBlobStream(server.url, created.id, created.upload_token, enc.ciphertextStream);
+    const uploading = L.upUploading(humanSize(totalLength));
+    s.message(uploading);
+    await putBlobChunked(
+      server.url,
+      created.id,
+      created.upload_token,
+      enc.ciphertextStream,
+      (sent) => {
+        // totalLength is the plaintext size; the ciphertext adds one tag per
+        // segment, so cap the read-out rather than showing 101%.
+        const pct = totalLength > 0 ? Math.min(100, Math.round((sent / totalLength) * 100)) : 100;
+        s.message(`${uploading} ${pct}%`);
+      },
+    );
     s.stop(L.upUploaded);
 
     const link = buildLink(server.url, created.id, enc.fragment);

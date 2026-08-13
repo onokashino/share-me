@@ -3,6 +3,7 @@ use share_me_api::{
     db::Db,
     routes::{build_router, init_tracing, AppState},
     storage::BlobStore,
+    upload_session::SessionStore,
     worker,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -20,9 +21,12 @@ async fn main() -> anyhow::Result<()> {
     let token = CancellationToken::new();
     let tracker = TaskTracker::new();
 
+    let sessions = SessionStore::new();
+
     tracker.spawn(worker::expiry_worker(
         db.clone(),
         blob.clone(),
+        sessions.clone(),
         cfg.resume_ttl_secs,
         Duration::from_secs(cfg.expiry_sweep_secs),
         token.clone(),
@@ -40,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
     // operator can front this with header-based extraction deliberately.
     let governor_conf = Arc::new(
         GovernorConfigBuilder::default()
-            .per_second(cfg.rate_limit_per_sec as u64)
+            .period(cfg.rate_limit_period())
             .burst_size(cfg.rate_limit_burst)
             .key_extractor(PeerIpKeyExtractor)
             .finish()
@@ -73,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         blob,
         cfg: cfg.clone(),
+        sessions,
     })
     .layer(GovernorLayer::new(governor_conf));
 

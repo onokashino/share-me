@@ -32,6 +32,9 @@ data/
 # Local design prototype (reference only — not part of the shipped app)
 /ex/
 
+# Launch / promo post drafts (kept local, never published to the repo)
+/launch/
+
 # AI-assistant tooling & local agent notes (kept local, never published)
 .serena/
 memory-bank/

@@ -13,7 +13,7 @@ tower-http = { version = "0.6", features = ["limit", "trace", "request-id", "uti
 tower_governor = "0.8"
 governor = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "postgres", "migrate", "macros", "chrono"] }
-object_store = { version = "0.13", features = ["aws"] }
+object_store = { version = "0.14", features = ["aws"] }
 figment = { version = "0.10", features = ["env", "test"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

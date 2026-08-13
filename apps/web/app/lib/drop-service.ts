@@ -39,12 +39,11 @@ import {
   KdfType,
   DEFAULT_SEGMENT_SIZE,
   type ParsedHeader,
-  type BundleEntry,
   type BundleStreamEntry,
 } from '@share-me/crypto';
 import { deriveArgon2, DEFAULT_ARGON_PARAMS } from './kdf-client';
 import { createUpload, getMeta, getHeaderBytes } from './actions';
-import { putBlob, putBlobStream, supportsRequestStreams } from './blob-upload';
+import { putBlobChunked } from './blob-upload';
 import { openCiphertextStream } from './blob-download';
 
 // Re-exported so existing tests (and any callers) can reach the shared bundle
@@ -109,6 +108,17 @@ function concatChunks(chunks: Uint8Array[]): Uint8Array {
 function estimateCipherLen(plaintextLen: number): number {
   const segs = plaintextLen === 0 ? 1 : Math.ceil(plaintextLen / DEFAULT_SEGMENT_SIZE);
   return plaintextLen + segs * GCM_TAG_LEN;
+}
+
+/** One-shot stream over bytes already in memory, so buffered and streamed
+ *  payloads share a single upload path. */
+function bytesToStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(bytes);
+      ctrl.close();
+    },
+  });
 }
 
 /** A pass-through stream that reports byte progress against a known total. */
@@ -183,34 +193,18 @@ export async function sealFiles(files: File[], opts: SealOpts): Promise<SealResu
   opts.onProgress(0.02);
   const metaName = files.length === 1 ? files[0].name : `${files.length} files`;
 
-  // Preferred path: stream each File from disk through encryption into the PUT.
-  if (supportsRequestStreams() && files.length > 0) {
-    const entries: BundleStreamEntry[] = files.map((f) => ({
-      name: f.name,
-      type: f.type || 'application/octet-stream',
-      size: f.size,
-      stream: () => f.stream() as ReadableStream<Uint8Array>,
-    }));
-    const { totalLength, stream } = encodeBundleStream(entries, 'files');
-    try {
-      return await _seal({ mode: 'stream', stream, totalLength }, metaName, 'application/x-share-me-bundle', opts);
-    } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') throw e;
-      // Streaming upload failed (e.g. no HTTP/2 on this host). Retry buffered
-      // with a fresh upload record; the orphaned streaming record expires.
-    }
-  }
-
-  const entries: BundleEntry[] = await Promise.all(
-    files.map(async (f) => ({
-      name: f.name,
-      type: f.type || 'application/octet-stream',
-      bytes: new Uint8Array(await f.arrayBuffer()),
-    })),
-  );
-  const bundle = encodeBundle(entries, 'files');
-  opts.onProgress(0.08);
-  return _seal({ mode: 'buffered', bytes: bundle }, metaName, 'application/x-share-me-bundle', opts);
+  // Every file is streamed off disk, through encryption, into bounded chunk
+  // uploads. Nothing needs the payload resident, so a multi-gigabyte drop costs
+  // the same memory as a small one, and there is no browser gate here, because
+  // each chunk is an ordinary fetch with a byte body.
+  const entries: BundleStreamEntry[] = files.map((f) => ({
+    name: f.name,
+    type: f.type || 'application/octet-stream',
+    size: f.size,
+    stream: () => f.stream() as ReadableStream<Uint8Array>,
+  }));
+  const { totalLength, stream } = encodeBundleStream(entries, 'files');
+  return _seal({ mode: 'stream', stream, totalLength }, metaName, 'application/x-share-me-bundle', opts);
 }
 
 export async function sealText(text: string, opts: SealOpts): Promise<SealResult> {
@@ -246,6 +240,8 @@ async function _seal(
   let downloadAuthToken: Uint8Array;
   let sendBlob: (id: string, uploadToken: string) => Promise<void>;
 
+  const onUploadProgress = (p: number) => opts.onProgress(0.65 + p * 0.33);
+
   if (payload.mode === 'stream') {
     const enc = await encryptFileStream({
       source: payload.stream,
@@ -256,10 +252,9 @@ async function _seal(
     header = enc.header;
     fragment = enc.fragment;
     downloadAuthToken = enc.downloadAuth.token;
-    const counted = enc.ciphertextStream.pipeThrough(
-      countingStream(estimateCipherLen(payload.totalLength), (p) => opts.onProgress(0.65 + p * 0.33)),
-    );
-    sendBlob = (id, uploadToken) => putBlobStream(id, uploadToken, counted);
+    const total = estimateCipherLen(payload.totalLength);
+    sendBlob = (id, uploadToken) =>
+      putBlobChunked(id, uploadToken, enc.ciphertextStream, total, onUploadProgress);
   } else {
     const enc = await encryptFile({
       plaintext: payload.bytes,
@@ -269,7 +264,9 @@ async function _seal(
     header = enc.header;
     fragment = enc.fragment;
     downloadAuthToken = enc.downloadAuth.token;
-    sendBlob = (id, uploadToken) => putBlob(id, uploadToken, enc.ciphertext, (p) => opts.onProgress(0.65 + p * 0.33));
+    const ciphertext = enc.ciphertext;
+    sendBlob = (id, uploadToken) =>
+      putBlobChunked(id, uploadToken, bytesToStream(ciphertext), ciphertext.length, onUploadProgress);
   }
   opts.onProgress(0.55);
 

@@ -13,6 +13,8 @@ pub enum AppError {
     Locked, // 423: file not yet unlocked (timed release)
     #[error("payload too large")]
     TooLarge,
+    #[error("busy")]
+    Busy, // 503: too many resumable uploads open at once
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error(transparent)]
@@ -33,6 +35,7 @@ impl IntoResponse for AppError {
             AppError::Gone => StatusCode::GONE,
             AppError::Locked => StatusCode::LOCKED,
             AppError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Db(_) | AppError::Storage(_) | AppError::Io(_) | AppError::Other(_) => {
                 tracing::error!(error = %self, "internal error");

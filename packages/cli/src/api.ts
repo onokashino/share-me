@@ -33,22 +33,116 @@ export async function createUpload(server: string, body: CreateBody): Promise<Cr
   return res.json() as Promise<CreateResp>;
 }
 
-export async function putBlobStream(
+/** Bytes per PATCH - see apps/web/app/lib/blob-upload.ts for the rationale. */
+export const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+const MAX_CHUNK_ATTEMPTS = 4;
+
+function takeBytes(queue: Uint8Array[], n: number): Uint8Array {
+  const out = new Uint8Array(n);
+  let filled = 0;
+  while (filled < n) {
+    const head = queue[0];
+    const need = n - filled;
+    if (head.length <= need) {
+      out.set(head, filled);
+      filled += head.length;
+      queue.shift();
+    } else {
+      out.set(head.subarray(0, need), filled);
+      queue[0] = head.subarray(need);
+      filled = n;
+    }
+  }
+  return out;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Upload the ciphertext as a series of bounded PATCHes rather than one PUT.
+ * A single request body is capped by whatever fronts the server (Cloudflare
+ * stops at 100 MB), and a drop mid-transfer would otherwise cost the lot.
+ */
+export async function putBlobChunked(
   server: string,
   id: string,
   uploadToken: string,
-  body: ReadableStream<Uint8Array>,
+  source: ReadableStream<Uint8Array>,
+  onProgress?: (bytesSent: number) => void,
+  chunkBytes: number = UPLOAD_CHUNK_BYTES,
 ): Promise<void> {
-  // `duplex: 'half'` is required by Node/undici to send a streaming request
-  // body; it is not yet in the DOM RequestInit type, hence the intersection.
-  const init = {
-    method: 'PUT',
-    headers: { authorization: `Bearer ${uploadToken}`, 'content-type': 'application/octet-stream' },
-    body,
-    duplex: 'half',
-  } as RequestInit & { duplex: 'half' };
-  const res = await fetch(`${server}/api/v1/uploads/${id}/blob`, init);
-  if (res.status !== 204) throw new Error(t().errHttp('blob upload', res.status));
+  const url = `${server}/api/v1/uploads/${id}/blob`;
+
+  const sendChunk = async (offset: number, body: Uint8Array, isFinal: boolean): Promise<void> => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_CHUNK_ATTEMPTS; attempt++) {
+      if (attempt > 0) await sleep(500 * 2 ** (attempt - 1));
+      try {
+        const res = await fetch(url, {
+          method: 'PATCH',
+          headers: {
+            authorization: `Bearer ${uploadToken}`,
+            'content-type': 'application/octet-stream',
+            'upload-offset': String(offset),
+            'upload-complete': isFinal ? '?1' : '?0',
+          },
+          // undici accepts a Uint8Array body; the DOM BodyInit type does not
+          // list it.
+          body: body as unknown as BodyInit,
+        });
+        if (res.status === 204) return;
+        if (res.status === 409) {
+          // Benign case: a retry of a chunk whose 204 was lost. The server
+          // already holds these bytes, so carry on from where it says it is.
+          const at = Number(res.headers.get('upload-offset'));
+          if (at === offset + body.length) return;
+          throw new Error(t().errHttp('blob upload (out of sync)', res.status));
+        }
+        throw new Error(t().errHttp('blob upload', res.status));
+      } catch (e) {
+        // fetch rejects with TypeError on network faults - the only failures a
+        // retry can fix.
+        if (!(e instanceof TypeError)) throw e;
+        lastError = e;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(t().errHttp('blob upload', 0));
+  };
+
+  const reader = source.getReader();
+  const pending: Uint8Array[] = [];
+  let pendingLen = 0;
+  let offset = 0;
+  let drained = false;
+  let sentFinal = false;
+
+  try {
+    while (!drained) {
+      const r = await reader.read();
+      if (r.done) drained = true;
+      else {
+        pending.push(r.value);
+        pendingLen += r.value.length;
+      }
+
+      while (pendingLen >= chunkBytes || (drained && pendingLen > 0)) {
+        const take = Math.min(chunkBytes, pendingLen);
+        const body = takeBytes(pending, take);
+        pendingLen -= take;
+        const isFinal = drained && pendingLen === 0;
+        await sendChunk(offset, body, isFinal);
+        offset += take;
+        sentFinal ||= isFinal;
+        onProgress?.(offset);
+      }
+    }
+    // Empty payload, or one ending exactly on a chunk boundary, still needs a
+    // request carrying the completion flag.
+    if (!sentFinal) await sendChunk(offset, new Uint8Array(0), true);
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export async function getHeader(server: string, id: string): Promise<Uint8Array> {
