@@ -114,8 +114,12 @@ export async function putBlobChunked(
           throw new Error(`upload out of sync: server holds ${at} bytes, expected ${offset}`);
         }
         if (RETRYABLE_STATUS.has(res.status)) {
+          // Retry-After is a floor, not a replacement for the backoff.
+          // tower_governor reports any sub-second wait as `0`, and obeying that
+          // literally spends the whole attempt budget in a few milliseconds
+          // without ever letting quota accrue.
           const after = retryAfterMs(res.headers.get('Retry-After'));
-          if (after !== undefined) waitMs = after;
+          if (after !== undefined) waitMs = Math.max(waitMs, after);
           lastError = new Error(`upload failed: HTTP ${res.status}`);
           continue;
         }

@@ -127,6 +127,30 @@ describe('putBlobChunked', () => {
     expect(sent[1]).toMatchObject({ offset: 0, final: true });
   });
 
+  it('backs off against a real token bucket, not just a canned 429', async () => {
+    // tower_governor reports any sub-second wait as `Retry-After: 0`. A client
+    // that obeys that literally retries in a tight loop, spends every attempt
+    // in milliseconds and never lets quota accrue, so a canned "429 then 204"
+    // fake passes while real uploads fail. Model the bucket instead: a request
+    // is only accepted once enough time has passed since the previous attempt.
+    const MIN_GAP_MS = 200;
+    let last = Date.now();
+    const { sent } = fakeServer(() => {
+      const now = Date.now();
+      const gap = now - last;
+      last = now;
+      if (gap >= MIN_GAP_MS) return undefined; // accepted
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    });
+
+    const payload = new Uint8Array(CHUNK - 4);
+    await putBlobChunked('id', 'tok', streamOf(payload), payload.length, () => {}, undefined, CHUNK);
+
+    // It got through, and it took more than one attempt to do so.
+    expect(sent.length).toBeGreaterThan(1);
+    expect(sent[sent.length - 1]).toMatchObject({ offset: 0, final: true });
+  });
+
   it('retries a 503 from a server shedding load', async () => {
     const payload = new Uint8Array(CHUNK - 4);
     const { sent } = fakeServer((call) =>
@@ -141,9 +165,26 @@ describe('putBlobChunked', () => {
   it('gives up after a bounded number of rate-limited attempts', async () => {
     const { sent } = fakeServer(() => new Response(null, { status: 429, headers: { 'Retry-After': '0' } }));
 
-    await expect(
-      putBlobChunked('id', 'tok', streamOf(new Uint8Array(CHUNK - 4)), CHUNK, () => {}, undefined, CHUNK),
-    ).rejects.toThrow(/HTTP 429/);
+    // The backoff is deliberately several seconds long, so run it on fake
+    // timers rather than making the suite wait it out.
+    vi.useFakeTimers();
+    try {
+      const upload = putBlobChunked(
+        'id',
+        'tok',
+        streamOf(new Uint8Array(CHUNK - 4)),
+        CHUNK,
+        () => {},
+        undefined,
+        CHUNK,
+      );
+      const settled = expect(upload).rejects.toThrow(/HTTP 429/);
+      await vi.runAllTimersAsync();
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+
     // Bounded: a permanently rate-limited server must not loop forever.
     expect(sent.length).toBeGreaterThan(1);
     expect(sent.length).toBeLessThanOrEqual(8);
